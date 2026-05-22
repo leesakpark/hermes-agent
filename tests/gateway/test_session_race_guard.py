@@ -15,7 +15,12 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import MessageEvent, MessageType, merge_pending_message_event
-from gateway.run import GatewayRunner, _AGENT_PENDING_SENTINEL
+from gateway.run import (
+    GatewayRunner,
+    _AGENT_PENDING_SENTINEL,
+    _INTERRUPT_REASON_USER_SIGNAL,
+    _gateway_interrupt_signal_payload,
+)
 from gateway.session import SessionSource, build_session_key
 
 
@@ -56,6 +61,8 @@ def _make_runner():
     runner._restart_detached = False
     runner._restart_via_service = False
     runner._restart_drain_timeout = 0.0
+    runner._busy_input_mode = "interrupt"
+    runner._busy_interrupt_prefixes = ()
     runner._stop_task = None
     runner._exit_code = None
     runner._update_runtime_status = MagicMock()
@@ -73,6 +80,13 @@ def _make_event(text="hello", chat_id="12345"):
         user_id="u1",
     )
     return MessageEvent(text=text, message_type=MessageType.TEXT, source=source)
+
+
+def test_gateway_interrupt_signal_requires_configured_prefix():
+    assert _gateway_interrupt_signal_payload("ㅁ") is None
+    assert _gateway_interrupt_signal_payload("ㅁ", ("ㅁ",)) == _INTERRUPT_REASON_USER_SIGNAL
+    assert _gateway_interrupt_signal_payload("ㅁ do this", ("ㅁ",)) == "do this"
+    assert _gateway_interrupt_signal_payload("ㅁdo this", ("ㅁ",)) is None
 
 
 # ------------------------------------------------------------------
@@ -277,6 +291,55 @@ async def test_recent_telegram_text_followup_is_queued_without_interrupt():
     fake_agent.interrupt.assert_not_called()
     adapter = runner.adapters[Platform.TELEGRAM]
     assert adapter._pending_messages[session_key].text == "follow-up"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "expected_payload"),
+    [
+        ("ㅁ", _INTERRUPT_REASON_USER_SIGNAL),
+        (" ㅁ ", _INTERRUPT_REASON_USER_SIGNAL),
+        ("ㅁ stop this and do that", "stop this and do that"),
+    ],
+)
+async def test_mieum_signal_interrupts_even_during_queue_grace(text, expected_payload):
+    runner = _make_runner()
+    runner._busy_input_mode = "queue"
+    runner._busy_interrupt_prefixes = ("ㅁ",)
+    event = _make_event(text=text)
+    session_key = build_session_key(event.source)
+
+    fake_agent = MagicMock()
+    fake_agent.get_activity_summary.return_value = {"seconds_since_activity": 0}
+    runner._running_agents[session_key] = fake_agent
+    import time as _time
+    runner._running_agents_ts[session_key] = _time.time()
+
+    result = await runner._handle_message(event)
+
+    assert result is None
+    fake_agent.interrupt.assert_called_once_with(expected_payload)
+    assert session_key not in runner.adapters[Platform.TELEGRAM]._pending_messages
+
+
+@pytest.mark.asyncio
+async def test_queue_mode_plain_text_still_queues_after_grace():
+    runner = _make_runner()
+    runner._busy_input_mode = "queue"
+    event = _make_event(text="이거는 그냥 큐")
+    session_key = build_session_key(event.source)
+
+    fake_agent = MagicMock()
+    fake_agent.get_activity_summary.return_value = {"seconds_since_activity": 10}
+    runner._running_agents[session_key] = fake_agent
+    import time as _time
+    runner._running_agents_ts[session_key] = _time.time() - 10
+
+    result = await runner._handle_message(event)
+
+    assert result is None
+    fake_agent.interrupt.assert_not_called()
+    assert runner.adapters[Platform.TELEGRAM]._pending_messages[session_key].text == "이거는 그냥 큐"
 
 
 @pytest.mark.asyncio

@@ -566,6 +566,40 @@ def _send_media_via_adapter(
             logger.warning("Job '%s': failed to send media %s: %s", job.get("id", "?"), media_path, e)
 
 
+def _mirror_cron_delivery_to_session(
+    *,
+    job: dict,
+    platform_name: str,
+    chat_id: str,
+    message_text: str,
+    thread_id: str | None = None,
+) -> None:
+    """Mirror a successfully delivered cron message into the target session.
+
+    Best-effort only: delivery already succeeded, so mirror failures must never
+    make cron retry or report a delivery error.
+    """
+    text = (message_text or "").strip()
+    if not text:
+        return
+    try:
+        from gateway.mirror import mirror_to_session
+
+        mirror_to_session(
+            platform=platform_name,
+            chat_id=chat_id,
+            message_text=text,
+            source_label="cron",
+            thread_id=thread_id,
+        )
+    except Exception as mirror_error:
+        logger.debug(
+            "Job '%s': failed to mirror cron delivery into session: %s",
+            job.get("id", "?"),
+            mirror_error,
+        )
+
+
 def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Optional[str]:
     """
     Deliver job output to the configured target(s) (origin chat, specific platform, etc.).
@@ -720,6 +754,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
 
                 if adapter_ok:
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
+                    _mirror_cron_delivery_to_session(
+                        job=job,
+                        platform_name=platform_name,
+                        chat_id=chat_id,
+                        message_text=cleaned_delivery_content,
+                        thread_id=thread_id,
+                    )
                     delivered = True
             except Exception as e:
                 logger.warning(
@@ -754,6 +795,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 continue
 
             logger.info("Job '%s': delivered to %s:%s", job["id"], platform_name, chat_id)
+            _mirror_cron_delivery_to_session(
+                job=job,
+                platform_name=platform_name,
+                chat_id=chat_id,
+                message_text=cleaned_delivery_content,
+                thread_id=thread_id,
+            )
 
     if delivery_errors:
         return "; ".join(delivery_errors)

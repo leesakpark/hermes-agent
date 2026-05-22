@@ -42,7 +42,7 @@ from collections import OrderedDict
 from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Optional, Any, List, Union
+from typing import Dict, Optional, Any, List, Union, Iterable
 
 # account_usage imports the OpenAI SDK chain (~230 ms). Only needed by
 # /usage; we still import it at module top in the gateway because test
@@ -1020,6 +1020,8 @@ _INTERRUPT_REASON_TIMEOUT = "Execution timed out (inactivity)"
 _INTERRUPT_REASON_SSE_DISCONNECT = "SSE client disconnected"
 _INTERRUPT_REASON_GATEWAY_SHUTDOWN = "Gateway shutting down"
 _INTERRUPT_REASON_GATEWAY_RESTART = "Gateway restarting"
+_INTERRUPT_REASON_USER_SIGNAL = "User interrupt requested"
+_DEFAULT_BUSY_INTERRUPT_PREFIXES: tuple[str, ...] = ()
 
 _CONTROL_INTERRUPT_MESSAGES = frozenset(
     {
@@ -1029,6 +1031,7 @@ _CONTROL_INTERRUPT_MESSAGES = frozenset(
         _INTERRUPT_REASON_SSE_DISCONNECT.lower(),
         _INTERRUPT_REASON_GATEWAY_SHUTDOWN.lower(),
         _INTERRUPT_REASON_GATEWAY_RESTART.lower(),
+        _INTERRUPT_REASON_USER_SIGNAL.lower(),
     }
 )
 
@@ -1039,6 +1042,33 @@ def _is_control_interrupt_message(message: Optional[str]) -> bool:
         return False
     normalized = " ".join(str(message).strip().split()).lower()
     return normalized in _CONTROL_INTERRUPT_MESSAGES
+
+
+def _gateway_interrupt_signal_payload(
+    message: Optional[str],
+    prefixes: Iterable[str] | None = None,
+) -> Optional[str]:
+    """Return interrupt payload for configured gateway busy-mode signals.
+
+    In gateway queue mode, normal follow-up text is queued for the next turn.
+    Operators can configure short prefix messages (for example ``ㅁ``) as an
+    escape hatch: send the prefix alone to interrupt without adding a follow-up,
+    or ``<prefix> <text>`` to interrupt and process ``<text>`` as the next turn.
+    """
+    if not message:
+        return None
+    text = str(message).strip()
+    for raw_prefix in prefixes or _DEFAULT_BUSY_INTERRUPT_PREFIXES:
+        prefix = str(raw_prefix or "").strip()
+        if not prefix:
+            continue
+        if text == prefix:
+            return _INTERRUPT_REASON_USER_SIGNAL
+        marker = f"{prefix} "
+        if text.startswith(marker):
+            followup = text[len(marker):].strip()
+            return followup or _INTERRUPT_REASON_USER_SIGNAL
+    return None
 
 
 def _skill_slug_from_frontmatter(skill_md: Path) -> tuple[str | None, str | None]:
@@ -1409,6 +1439,7 @@ class GatewayRunner:
     # blow up on attribute access.
     _running_agents_ts: Dict[str, float] = {}
     _busy_input_mode: str = "interrupt"
+    _busy_interrupt_prefixes: tuple[str, ...] = _DEFAULT_BUSY_INTERRUPT_PREFIXES
     _restart_drain_timeout: float = DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT
     _exit_code: Optional[int] = None
     _draining: bool = False
@@ -1435,6 +1466,7 @@ class GatewayRunner:
         self._service_tier = self._load_service_tier()
         self._show_reasoning = self._load_show_reasoning()
         self._busy_input_mode = self._load_busy_input_mode()
+        self._busy_interrupt_prefixes = self._load_busy_interrupt_prefixes()
         self._restart_drain_timeout = self._load_restart_drain_timeout()
         self._provider_routing = self._load_provider_routing()
         self._fallback_model = self._load_fallback_model()
@@ -2726,6 +2758,41 @@ class GatewayRunner:
         if mode == "steer":
             return "steer"
         return "interrupt"
+
+    @staticmethod
+    def _load_busy_interrupt_prefixes() -> tuple[str, ...]:
+        """Load message prefixes that force an interrupt while busy.
+
+        Config key: ``display.busy_interrupt_prefixes``. The env override is a
+        comma-separated ``HERMES_GATEWAY_BUSY_INTERRUPT_PREFIXES`` string. Empty
+        by default so upstream installs do not reserve any casual text.
+        """
+        raw: Any = os.getenv("HERMES_GATEWAY_BUSY_INTERRUPT_PREFIXES", "").strip()
+        if not raw:
+            try:
+                import yaml as _y
+                cfg_path = _hermes_home / "config.yaml"
+                if cfg_path.exists():
+                    with open(cfg_path, encoding="utf-8") as _f:
+                        cfg = _y.safe_load(_f) or {}
+                    raw = cfg_get(cfg, "display", "busy_interrupt_prefixes", default=()) or ()
+            except Exception:
+                raw = ()
+        if isinstance(raw, str):
+            candidates = raw.split(",")
+        elif isinstance(raw, (list, tuple, set)):
+            candidates = raw
+        else:
+            candidates = ()
+        prefixes: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            prefix = str(candidate or "").strip()
+            if not prefix or prefix in seen:
+                continue
+            prefixes.append(prefix)
+            seen.add(prefix)
+        return tuple(prefixes)
 
     @staticmethod
     def _load_restart_drain_timeout() -> float:
@@ -6962,6 +7029,20 @@ class GatewayRunner:
                     f"mid-turn. Wait for the current response or `/stop` first."
                 )
 
+            running_agent_for_signal = self._running_agents.get(_quick_key)
+            interrupt_signal_payload = _gateway_interrupt_signal_payload(
+                event.text,
+                self._busy_interrupt_prefixes,
+            )
+            if (
+                interrupt_signal_payload is not None
+                and running_agent_for_signal is not None
+                and running_agent_for_signal is not _AGENT_PENDING_SENTINEL
+            ):
+                logger.debug("PRIORITY explicit interrupt signal for session %s", _quick_key)
+                running_agent_for_signal.interrupt(interrupt_signal_payload)
+                return None
+
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
                 adapter = self.adapters.get(source.platform)
@@ -7022,6 +7103,14 @@ class GatewayRunner:
                     if self._queue_during_drain_enabled()
                     else f"⏳ Gateway is {self._status_action_gerund()} and is not accepting another turn right now."
                 )
+            interrupt_signal_payload = _gateway_interrupt_signal_payload(
+                event.text,
+                self._busy_interrupt_prefixes,
+            )
+            if interrupt_signal_payload is not None and running_agent is not None:
+                logger.debug("PRIORITY explicit interrupt signal for session %s", _quick_key)
+                running_agent.interrupt(interrupt_signal_payload)
+                return None
             if self._busy_input_mode == "queue":
                 logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
                 self._queue_or_replace_pending_event(_quick_key, event)
@@ -8792,13 +8881,34 @@ class GatewayRunner:
                     try:
                         _foot_adapter = self.adapters.get(source.platform)
                         if _foot_adapter:
-                            await _foot_adapter.send(
+                            _footer_metadata = self._thread_metadata_for_source(
+                                source, self._reply_anchor_for_event(event)
+                            )
+                            _footer_send = await _foot_adapter.send(
                                 source.chat_id,
                                 _footer_line,
-                                metadata=self._thread_metadata_for_source(source, self._reply_anchor_for_event(event)),
+                                metadata=_footer_metadata,
+                            )
+                            if getattr(_footer_send, "success", False):
+                                logger.info(
+                                    "Sent trailing runtime footer for streamed response on %s chat=%s",
+                                    source.platform,
+                                    source.chat_id,
+                                )
+                            else:
+                                logger.warning(
+                                    "Trailing runtime footer send failed on %s chat=%s: %s",
+                                    source.platform,
+                                    source.chat_id,
+                                    getattr(_footer_send, "error", None),
+                                )
+                        else:
+                            logger.warning(
+                                "Trailing runtime footer skipped: no adapter for platform %s",
+                                source.platform,
                             )
                     except Exception as _e:
-                        logger.debug("trailing footer send failed: %s", _e)
+                        logger.warning("trailing footer send failed: %s", _e)
                 return None
 
             return response

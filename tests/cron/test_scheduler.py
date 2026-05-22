@@ -773,8 +773,8 @@ class TestDeliverResultWrapping:
         assert "MEDIA:" not in text_sent
         assert "Report" in text_sent
 
-    def test_no_mirror_to_session_call(self):
-        """Cron deliveries should NOT mirror into the gateway session."""
+    def test_delivery_mirrors_to_target_session(self):
+        """Cron deliveries should be inserted into the receiving gateway conversation."""
         from gateway.config import Platform
 
         pconfig = MagicMock()
@@ -788,11 +788,19 @@ class TestDeliverResultWrapping:
             job = {
                 "id": "test-job",
                 "deliver": "origin",
-                "origin": {"platform": "telegram", "chat_id": "123"},
+                "origin": {"platform": "telegram", "chat_id": "123", "thread_id": "456"},
             }
             _deliver_result(job, "Hello!")
 
-        mirror_mock.assert_not_called()
+        mirror_mock.assert_called_once_with(
+            platform="telegram",
+            chat_id="123",
+            message_text=mirror_mock.call_args.kwargs["message_text"],
+            source_label="cron",
+            thread_id="456",
+        )
+        assert "Cronjob Response: test-job" in mirror_mock.call_args.kwargs["message_text"]
+        assert "Hello!" in mirror_mock.call_args.kwargs["message_text"]
 
     def test_origin_delivery_preserves_thread_id(self):
         """Origin delivery should forward thread_id to the send helper."""

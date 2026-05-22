@@ -125,8 +125,28 @@ def _resolve_codex_usage_url(base_url: str) -> str:
 
 
 def _fetch_codex_account_usage() -> Optional[AccountUsageSnapshot]:
-    creds = resolve_codex_runtime_credentials(refresh_if_expiring=True)
-    token_data = _read_codex_tokens()
+    try:
+        creds = resolve_codex_runtime_credentials(refresh_if_expiring=True)
+    except Exception:
+        # Newer Hermes auth flows can store Codex OAuth only in the multi-
+        # credential pool.  The older singleton resolver above is still used by
+        # existing code paths, but account usage should follow the same runtime
+        # credential source as the agent.
+        from agent.credential_pool import load_pool
+
+        pool = load_pool("openai-codex")
+        entry = pool.select() if pool and pool.has_credentials() else None
+        if entry is None:
+            raise
+        creds = {
+            "api_key": entry.runtime_api_key,
+            "base_url": (entry.runtime_base_url or "").rstrip("/"),
+            "last_refresh": entry.last_refresh,
+        }
+    try:
+        token_data = _read_codex_tokens()
+    except Exception:
+        token_data = {}
     tokens = token_data.get("tokens") or {}
     account_id = str(tokens.get("account_id", "") or "").strip() or None
     headers = {

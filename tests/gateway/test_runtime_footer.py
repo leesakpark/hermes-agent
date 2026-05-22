@@ -4,9 +4,12 @@ appended to final gateway replies."""
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
+import gateway.runtime_footer as runtime_footer
 from gateway.runtime_footer import (
     _home_relative_cwd,
     _model_short,
@@ -135,6 +138,44 @@ def test_format_footer_custom_field_order():
         fields=("context_pct", "model"),  # swapped + no cwd
     )
     assert out == "50% · gpt-5.4"
+
+
+def test_format_footer_account_weekly_includes_remaining_period(monkeypatch):
+    reset_at = datetime.now(timezone.utc) + timedelta(days=6, hours=23)
+    snapshot = SimpleNamespace(
+        windows=(SimpleNamespace(label="Weekly", used_percent=52.2, reset_at=reset_at),)
+    )
+    monkeypatch.setattr(runtime_footer, "_fetch_account_usage_cached", lambda **_: snapshot)
+
+    out = format_runtime_footer(
+        model="gpt-5.5",
+        context_tokens=0,
+        context_length=None,
+        cwd="",
+        fields=("account_weekly_remaining",),
+        user_config={"model": {"provider": "openai-codex"}},
+    )
+
+    assert out.startswith("주간 48% 남음 · ")
+    assert "후 리셋" in out
+
+
+def test_format_footer_account_weekly_without_reset_still_renders(monkeypatch):
+    snapshot = SimpleNamespace(
+        windows=(SimpleNamespace(label="Weekly", used_percent=52.2, reset_at=None),)
+    )
+    monkeypatch.setattr(runtime_footer, "_fetch_account_usage_cached", lambda **_: snapshot)
+
+    out = format_runtime_footer(
+        model="gpt-5.5",
+        context_tokens=0,
+        context_length=None,
+        cwd="",
+        fields=("account_weekly_remaining",),
+        user_config={"model": {"provider": "openai-codex"}},
+    )
+
+    assert out == "주간 48% 남음"
 
 
 def test_format_footer_unknown_field_silently_ignored():
